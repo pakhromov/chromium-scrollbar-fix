@@ -1,0 +1,9 @@
+[repository]
+name = "hyprland-scrollbar-fix-chromium"
+authors = ["pakhromov"]
+
+[scrollbar_fix]
+description = "Jump-on-click scrollbars for Chromium browsers"
+authors = ["pakhromov"]
+output = "libscrollbar_fix.so"
+build = ["make"]
