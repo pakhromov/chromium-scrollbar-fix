@@ -1,6 +1,8 @@
 # Chromium scrollbar fix
 
-Chromium's scrollbars are severely lacking compared to Firefox's: you cannot just click anywhere on the track expecting the handle to jump there immediately and remain in a dragged state. This feature is essential for me, as I am used to being able to flick my mouse to the right and grab the scrollbar immediately from any position, without having to aim vertically for the handle. There are issues open about this for several Chromium-based browsers:
+Chromium's scrollbars are severely lacking compared to Firefox's: you cannot just click anywhere on the track expecting the handle to jump there immediately and remain in a dragged state. This feature is essential for me, as I am used to being able to flick my mouse to the right and grab the scrollbar immediately from any position, without having to aim vertically for the handle.
+
+There are issues open about this for several Chromium-based browsers:
 - [Helium](https://github.com/imputnet/helium/issues/202)
 - [Brave](https://community.brave.app/t/the-click-behavior-of-the-scrollbar/605250)
 - [Thorium](https://github.com/Alex313031/thorium/issues/1018)
