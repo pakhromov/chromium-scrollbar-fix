@@ -9,6 +9,7 @@
 #include <hyprland/src/managers/SeatManager.hpp>
 #include <hyprland/src/protocols/core/Compositor.hpp>
 #include <hyprland/src/protocols/core/DataDevice.hpp>
+#include <hyprland/src/protocols/core/Seat.hpp>
 #include <hyprutils/utils/ScopeGuard.hpp>
 
 #include <lua.hpp>
@@ -28,9 +29,14 @@
 namespace {
 using Button = void (*)(CSeatManager*, uint32_t, uint32_t, wl_pointer_button_state);
 using Motion = void (*)(CSeatManager*, uint32_t, const Vector2D&);
+using Enter = void (*)(CWLPointerResource*, SP<CWLSurfaceResource>, const Vector2D&);
+using SendModifiers = void (*)(CWlKeyboard*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 CFunctionHook* buttonHook = nullptr;
+CFunctionHook* modifiersHook = nullptr;
 CFunctionHook* motionHook = nullptr;
-bool motionHooked = false; // only while a rule has edge margins
+CFunctionHook* enterHook = nullptr;
+bool edgesHooked = false; // motion and enter, only while a rule has edge margins
+bool reloading = false;   // rules are incomplete until the reload has finished
 CHyprSignalListener preReload;
 CHyprSignalListener reloaded;
 std::unordered_map<std::string, ScrollbarFix::Rule> rules;
@@ -48,20 +54,20 @@ struct Modifiers {
     uint32_t depressed, latched, locked, group;
 };
 
-Modifiers physicalModifiers(const SP<IKeyboard>& keyboard) {
-    const auto& current = keyboard->m_modifiersState;
-    Modifiers mods{current.depressed, current.latched, current.locked, current.group};
-    // Match Hyprland's shared keyboard state, including a modifier held on
-    // another physical keyboard. Never write to an XKB state or a key binding.
-    for (const auto& other : g_pInputManager->m_keyboards) {
-        if (!other->m_enabled || !other->shareStates() ||
-            (other->isVirtual() && g_pInputManager->shouldIgnoreVirtualKeyboard(other)))
-            continue;
-        mods.depressed |= other->m_modifiersState.depressed;
-        mods.latched |= other->m_modifiersState.latched;
-        mods.locked |= other->m_modifiersState.locked;
+// What the focused client was last told, and the surface focused at the time. This
+// cannot be derived from the keyboards: Hyprland merges all keyboards' locked and
+// latched modifiers on keyboard focus, but sends only the active keyboard's on a
+// modifier change.
+Modifiers sentModifiers{};
+WP<CWLSurfaceResource> sentModifiersSurface;
+
+void recordModifiers(CWlKeyboard* resource, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
+    const auto focus = g_pSeatManager->m_state.keyboardFocusResource.lock();
+    if (focus && focus->client() == resource->client()) {
+        sentModifiers = {depressed, latched, locked, group};
+        sentModifiersSurface = g_pSeatManager->m_state.keyboardFocus;
     }
-    return mods;
+    reinterpret_cast<SendModifiers>(modifiersHook->m_original)(resource, serial, depressed, latched, locked, group);
 }
 
 bool inConfiguredStrip(const SP<CWLSurfaceResource>& surface) {
@@ -73,7 +79,8 @@ bool inConfiguredStrip(const SP<CWLSurfaceResource>& surface) {
     if (rule == rules.end())
         return false;
 
-    const auto box = window->logicalBox();
+    // The main surface only: logicalBox() adds borders, shadows and popups.
+    const auto box = window->surfaceLogicalBox();
     if (!box)
         return false;
     const auto point = g_pInputManager->getMouseCoordsInternal() - box->pos();
@@ -116,7 +123,12 @@ void sendButton(CSeatManager* seat, uint32_t time, uint32_t button, wl_pointer_b
         keyboardSurface->client() != surface->client())
         return original(seat, time, button, state);
 
-    const auto mods = physicalModifiers(keyboard);
+    // Without a record of the client's modifiers they could not be restored, so
+    // leave the click alone. After loading the plugin into a running session, that
+    // lasts until the next modifier key press or keyboard focus change.
+    if (sentModifiersSurface != keyboardSurface)
+        return original(seat, time, button, state);
+    const auto mods = sentModifiers;
     if (pressed && (mods.depressed | mods.latched))
         return original(seat, time, button, state);
     const auto shift = mask(keyboard->m_xkbKeymap, XKB_MOD_NAME_SHIFT);
@@ -168,10 +180,41 @@ Vector2D applyEdgeMargins(const SP<CWLSurfaceResource>& surface, const Vector2D&
             ScrollbarFix::applyMargins(local.y, size.y, margins.top, margins.bottom)};
 }
 
-// Entering a surface is not hooked: Hyprland follows it with a motion event.
 void sendMotion(CSeatManager* seat, uint32_t time, const Vector2D& local) {
     const auto position = applyEdgeMargins(seat->m_state.pointerFocus.lock(), local);
     reinterpret_cast<Motion>(motionHook->m_original)(seat, time, position);
+}
+
+// Some focus changes, such as switching grouped windows, enter without a motion.
+void sendEnter(CWLPointerResource* pointer, SP<CWLSurfaceResource> surface, const Vector2D& local) {
+    const auto position = applyEdgeMargins(surface, local);
+    reinterpret_cast<Enter>(enterHook->m_original)(pointer, surface, position);
+}
+
+// Install the edge hooks with the first rule that has margins and remove them with
+// the last, so that without margins no pointer event passes through this plugin.
+bool updateEdgeHooks() {
+    largestMargin = 0;
+    for (const auto& [app, rule] : rules) {
+        const auto& margins = rule.edgeMargins;
+        largestMargin = std::max({largestMargin, margins.top, margins.right, margins.bottom, margins.left});
+    }
+    if (edgesHooked == (largestMargin > 0) || (edgesHooked && reloading))
+        return true;
+    if (edgesHooked) {
+        motionHook->unhook();
+        enterHook->unhook();
+        edgesHooked = false;
+        return true;
+    }
+    if (!motionHook || !enterHook || !motionHook->hook())
+        return false;
+    if (!enterHook->hook()) {
+        motionHook->unhook();
+        return false;
+    }
+    edgesHooked = true;
+    return true;
 }
 
 int integer(lua_State* state, const char* field, bool required) {
@@ -240,14 +283,13 @@ int addRule(lua_State* state) {
     const int bottom = integer(state, "gap_bottom", false);
     const int fullscreen = integer(state, "gaps_fullscreen", false);
     const auto margins = edgeMargins(state);
-    const int largest = std::max({margins.top, margins.right, margins.bottom, margins.left});
-    if (largest && !motionHooked) {
-        motionHooked = motionHook && motionHook->hook();
-        if (!motionHooked)
-            return luaL_error(state, "scrollbar_fix.edge_margins: cannot hook pointer motion, another plugin may be using it");
+    auto& rule = rules[std::string(app, length)];
+    rule = {width, top, bottom, fullscreen, margins};
+    if (!updateEdgeHooks()) {
+        rule.edgeMargins = {};
+        updateEdgeHooks();
+        return luaL_error(state, "scrollbar_fix.edge_margins: cannot hook pointer events, another plugin may be using them");
     }
-    largestMargin = std::max(largestMargin, largest);
-    rules.insert_or_assign(std::string(app, length), ScrollbarFix::Rule{width, top, bottom, fullscreen, margins});
     return 0;
 }
 }
@@ -263,24 +305,35 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     buttonHook = HyprlandAPI::createFunctionHook(handle, target, reinterpret_cast<void*>(&sendButton));
     if (!buttonHook || !buttonHook->hook())
         throw std::runtime_error("scrollbar_fix: cannot hook button delivery");
-    // Installed by the first rule with edge margins; without one, motion never
-    // passes through this plugin.
+    // Without this record no click is converted, but edge margins still work.
+    target = dlsym(RTLD_DEFAULT, "_ZN11CWlKeyboard13sendModifiersEjjjjj");
+    if (target)
+        modifiersHook = HyprlandAPI::createFunctionHook(handle, target, reinterpret_cast<void*>(&recordModifiers));
+    if (!modifiersHook || !modifiersHook->hook())
+        HyprlandAPI::addNotification(handle, "[scrollbar_fix] Scrollbar clicks are disabled: cannot track modifiers, another plugin may be using the same function",
+                                     CHyprColor{1.0, 0.2, 0.2, 1.0}, 15000);
+    // Created here, installed by updateEdgeHooks() when needed.
     target = dlsym(RTLD_DEFAULT, "_ZN12CSeatManager17sendPointerMotionEjRKN9Hyprutils4Math8Vector2DE");
     if (target)
         motionHook = HyprlandAPI::createFunctionHook(handle, target, reinterpret_cast<void*>(&sendMotion));
+    target = dlsym(RTLD_DEFAULT, "_ZN18CWLPointerResource9sendEnterEN9Hyprutils6Memory14CSharedPointerI18CWLSurfaceResourceEERKNS0_4Math8Vector2DE");
+    if (target)
+        enterHook = HyprlandAPI::createFunctionHook(handle, target, reinterpret_cast<void*>(&sendEnter));
     if (!HyprlandAPI::addLuaFunction(handle, "scrollbar_fix", "rule", addRule)) {
         buttonHook->unhook();
+        if (modifiersHook)
+            modifiersHook->unhook();
         throw std::runtime_error("scrollbar_fix: cannot register Lua configuration");
     }
     preReload = Event::bus()->m_events.config.preReload.listen([] {
         rules.clear();
-        largestMargin = 0;
+        reloading = true;
     });
     reloaded = Event::bus()->m_events.config.reloaded.listen([] {
-        if (motionHooked && !largestMargin)
-            motionHooked = !motionHook->unhook();
+        reloading = false;
+        updateEdgeHooks(); // the new configuration may have no margins left
     });
-    return {"scrollbar_fix", "Plain left clicks in per-app scrollbar strips become Shift-clicks", "local", "0.3.0"};
+    return {"scrollbar_fix", "Plain left clicks in per-app scrollbar strips become Shift-clicks", "local", "0.3.2"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
@@ -288,9 +341,11 @@ APICALL EXPORT void PLUGIN_EXIT() {
     reloaded.reset();
     if (buttonHook)
         buttonHook->unhook();
-    if (motionHooked)
-        motionHook->unhook();
-    clickSurface.reset();
+    if (modifiersHook)
+        modifiersHook->unhook();
     rules.clear();
-    largestMargin = 0;
+    reloading = false;
+    updateEdgeHooks();
+    clickSurface.reset();
+    sentModifiersSurface.reset();
 }
