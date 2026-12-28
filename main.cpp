@@ -16,6 +16,7 @@
 #include <dlfcn.h>
 #include <xkbcommon/xkbcommon.h>
 
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <stdexcept>
@@ -26,9 +27,14 @@
 
 namespace {
 using Button = void (*)(CSeatManager*, uint32_t, uint32_t, wl_pointer_button_state);
+using Motion = void (*)(CSeatManager*, uint32_t, const Vector2D&);
 CFunctionHook* buttonHook = nullptr;
+CFunctionHook* motionHook = nullptr;
+bool motionHooked = false; // only while a rule has edge margins
 CHyprSignalListener preReload;
+CHyprSignalListener reloaded;
 std::unordered_map<std::string, ScrollbarFix::Rule> rules;
+int largestMargin = 0; // of all rules
 WP<CWLSurfaceResource> clickSurface;
 
 uint32_t mask(xkb_keymap* keymap, const char* name) {
@@ -139,6 +145,35 @@ void sendButton(CSeatManager* seat, uint32_t time, uint32_t button, wl_pointer_b
     seat->sendPointerFrame();
 }
 
+// Report positions within an app's edge margins as the margin's inner end. Browsers
+// may ignore a few pixels at an edge, and Chromium may round a position just inside
+// the right or bottom edge (1919.992 of 1920) to one outside the window.
+Vector2D applyEdgeMargins(const SP<CWLSurfaceResource>& surface, const Vector2D& local) {
+    if (!surface)
+        return local;
+    const auto size = surface->m_current.size;
+    // Nearly all motion ends here, before any window lookup.
+    if (local.x >= largestMargin && local.y >= largestMargin && local.x <= size.x - largestMargin && local.y <= size.y - largestMargin)
+        return local;
+
+    const auto hlSurface = Desktop::View::CWLSurface::fromResource(surface);
+    const auto window = hlSurface ? Desktop::View::CWindow::fromView(hlSurface->view()) : nullptr;
+    if (!window || !window->mapped())
+        return local;
+    const auto rule = rules.find(window->metadata().appID());
+    if (rule == rules.end())
+        return local;
+    const auto& margins = rule->second.edgeMargins;
+    return {ScrollbarFix::applyMargins(local.x, size.x, margins.left, margins.right),
+            ScrollbarFix::applyMargins(local.y, size.y, margins.top, margins.bottom)};
+}
+
+// Entering a surface is not hooked: Hyprland follows it with a motion event.
+void sendMotion(CSeatManager* seat, uint32_t time, const Vector2D& local) {
+    const auto position = applyEdgeMargins(seat->m_state.pointerFocus.lock(), local);
+    reinterpret_cast<Motion>(motionHook->m_original)(seat, time, position);
+}
+
 int integer(lua_State* state, const char* field, bool required) {
     lua_getfield(state, 1, field);
     if (!required && lua_isnil(state, -1)) {
@@ -153,14 +188,45 @@ int integer(lua_State* state, const char* field, bool required) {
     return static_cast<int>(value);
 }
 
+ScrollbarFix::EdgeMargins edgeMargins(lua_State* state) {
+    ScrollbarFix::EdgeMargins margins;
+    lua_getfield(state, 1, "edge_margins");
+    if (lua_isnil(state, -1)) {
+        lua_pop(state, 1);
+        return margins;
+    }
+    if (!lua_istable(state, -1))
+        luaL_error(state, "scrollbar_fix.edge_margins must be a table such as { top = 3, right = 1 }");
+    lua_pushnil(state);
+    while (lua_next(state, -2)) {
+        const char* side = lua_type(state, -2) == LUA_TSTRING ? lua_tostring(state, -2) : "";
+        int* margin = !std::strcmp(side, "top")  ? &margins.top :
+            !std::strcmp(side, "right")          ? &margins.right :
+            !std::strcmp(side, "bottom")         ? &margins.bottom :
+            !std::strcmp(side, "left")           ? &margins.left :
+                                                   nullptr;
+        if (!margin)
+            luaL_error(state, "scrollbar_fix.edge_margins accepts only top, right, bottom, left");
+        int valid = 0;
+        const auto value = lua_tointegerx(state, -1, &valid);
+        if (!valid || lua_type(state, -1) != LUA_TNUMBER || value < 0 || value > INT_MAX)
+            luaL_error(state, "scrollbar_fix.edge_margins.%s must be a non-negative integer", side);
+        *margin = static_cast<int>(value);
+        lua_pop(state, 1);
+    }
+    lua_pop(state, 1);
+    return margins;
+}
+
 int addRule(lua_State* state) {
     luaL_checktype(state, 1, LUA_TTABLE);
     lua_pushnil(state);
     while (lua_next(state, 1)) {
         const char* key = lua_type(state, -2) == LUA_TSTRING ? lua_tostring(state, -2) : nullptr;
         if (!key || (std::strcmp(key, "app") && std::strcmp(key, "scrollbar_width") &&
-                     std::strcmp(key, "gap_top") && std::strcmp(key, "gap_bottom") && std::strcmp(key, "gaps_fullscreen")))
-            return luaL_error(state, "scrollbar_fix.rule accepts only app, scrollbar_width, gap_top, gap_bottom, gaps_fullscreen");
+                     std::strcmp(key, "gap_top") && std::strcmp(key, "gap_bottom") && std::strcmp(key, "gaps_fullscreen") &&
+                     std::strcmp(key, "edge_margins")))
+            return luaL_error(state, "scrollbar_fix.rule accepts only app, scrollbar_width, gap_top, gap_bottom, gaps_fullscreen, edge_margins");
         lua_pop(state, 1);
     }
     lua_getfield(state, 1, "app");
@@ -173,7 +239,15 @@ int addRule(lua_State* state) {
     const int top = integer(state, "gap_top", false);
     const int bottom = integer(state, "gap_bottom", false);
     const int fullscreen = integer(state, "gaps_fullscreen", false);
-    rules.insert_or_assign(std::string(app, length), ScrollbarFix::Rule{width, top, bottom, fullscreen});
+    const auto margins = edgeMargins(state);
+    const int largest = std::max({margins.top, margins.right, margins.bottom, margins.left});
+    if (largest && !motionHooked) {
+        motionHooked = motionHook && motionHook->hook();
+        if (!motionHooked)
+            return luaL_error(state, "scrollbar_fix.edge_margins: cannot hook pointer motion, another plugin may be using it");
+    }
+    largestMargin = std::max(largestMargin, largest);
+    rules.insert_or_assign(std::string(app, length), ScrollbarFix::Rule{width, top, bottom, fullscreen, margins});
     return 0;
 }
 }
@@ -189,18 +263,34 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     buttonHook = HyprlandAPI::createFunctionHook(handle, target, reinterpret_cast<void*>(&sendButton));
     if (!buttonHook || !buttonHook->hook())
         throw std::runtime_error("scrollbar_fix: cannot hook button delivery");
+    // Installed by the first rule with edge margins; without one, motion never
+    // passes through this plugin.
+    target = dlsym(RTLD_DEFAULT, "_ZN12CSeatManager17sendPointerMotionEjRKN9Hyprutils4Math8Vector2DE");
+    if (target)
+        motionHook = HyprlandAPI::createFunctionHook(handle, target, reinterpret_cast<void*>(&sendMotion));
     if (!HyprlandAPI::addLuaFunction(handle, "scrollbar_fix", "rule", addRule)) {
         buttonHook->unhook();
         throw std::runtime_error("scrollbar_fix: cannot register Lua configuration");
     }
-    preReload = Event::bus()->m_events.config.preReload.listen([] { rules.clear(); });
-    return {"scrollbar_fix", "Plain left clicks in per-app scrollbar strips become Shift-clicks", "local", "0.2.0"};
+    preReload = Event::bus()->m_events.config.preReload.listen([] {
+        rules.clear();
+        largestMargin = 0;
+    });
+    reloaded = Event::bus()->m_events.config.reloaded.listen([] {
+        if (motionHooked && !largestMargin)
+            motionHooked = !motionHook->unhook();
+    });
+    return {"scrollbar_fix", "Plain left clicks in per-app scrollbar strips become Shift-clicks", "local", "0.3.0"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
     preReload.reset();
+    reloaded.reset();
     if (buttonHook)
         buttonHook->unhook();
+    if (motionHooked)
+        motionHook->unhook();
     clickSurface.reset();
     rules.clear();
+    largestMargin = 0;
 }

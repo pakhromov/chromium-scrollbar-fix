@@ -21,11 +21,14 @@ if hl.plugin.scrollbar_fix then
         gap_top = 80, -- number of pixels from the top edge of the window to the beginning of the scrollbar (tabs, address bar, bookmarks, scrollbar arrow icon)
         gap_bottom = 15, -- number of pixels from the bottom edge of the window to the end of the scrollbar (scrollbar arrow icon)
         gaps_fullscreen = 15, -- number of pixels from both top and bottom edges of the screen when the browser enters fullscreen (only scrollbar arrow icons)
+        edge_margins = { right = 1, bottom = 1 }, -- optional, empty by default, see below
     })
 end
 ```
 
 You can have different rules for different browsers. The coordinates are relative to the app window, so it works even when the browser is floating or tiled alongside other apps.
+
+`edge_margins` is for browsers that ignore the mouse at the very edges of the window. For each side, it sets how many pixels away from that edge the reported mouse position is kept: with `top = 3`, moving, clicking or scrolling anywhere in the top 3 pixels reaches the browser as if it happened 3 pixels from the top. Another way to achieve this is to use Hyprland's `hotspot_padding`, but it is applied globally to every app and restricts the actual cursor movement (you cannot select the whole screen for a screenshot, for example).
 
 To get the scrollbar always showing in any Chromium-based browser, use this flag:
 
